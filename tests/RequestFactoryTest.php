@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Sailantis\SpiralVolucer\Tests;
 
+use Nyholm\Psr7\Factory\Psr17Factory;
 use PHPUnit\Framework\TestCase;
 use Sailantis\SpiralVolucer\RequestFactory;
 use Sailantis\SpiralVolucer\WorkerRunner;
@@ -32,6 +33,8 @@ final class RequestFactoryTest extends TestCase
             scriptFilename: $overrides['scriptFilename'] ?? '/srv/app/public/index.php',
             https: $overrides['https'] ?? false,
             body: $overrides['body'] ?? '',
+            post: $overrides['post'] ?? [],
+            files: $overrides['files'] ?? [],
         );
     }
 
@@ -139,5 +142,90 @@ final class RequestFactoryTest extends TestCase
         self::assertSame(['[::1]', '8080'], RequestFactory::splitHost('[::1]:8080', false));
         self::assertSame(['[::1]', '80'], RequestFactory::splitHost('[::1]', false));
         self::assertSame(['localhost', '80'], RequestFactory::splitHost(null, false));
+    }
+
+    /**
+     * A multipart upload reaches `getUploadedFiles()` and `getParsedBody()`, and can be moved.
+     *
+     * This bridge needed no test-flag of its own, unlike the two Symfony-based ones:
+     * `Nyholm\Psr7\UploadedFile::moveTo()` branches on `PHP_SAPI === 'cli'` and uses `rename()`
+     * instead of `move_uploaded_file()`, which is precisely the situation a worker is in. The
+     * test asserts that rather than assuming it, because a Nyholm upgrade could change it.
+     */
+    public function test_a_multipart_upload_reaches_the_psr7_request_and_can_be_moved(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'spup');
+        self::assertIsString($path);
+        file_put_contents($path, 'FILEBYTES');
+
+        $request = self::request([
+            'method' => 'POST',
+            'uri' => '/upload',
+            'headers' => ['Content-Type' => 'multipart/form-data; boundary=X'],
+            'body' => "--X\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nA title\r\n"
+                . "--X\r\nContent-Disposition: form-data; name=\"doc\"; filename=\"a.txt\"\r\n"
+                . "Content-Type: text/plain\r\n\r\nFILEBYTES\r\n--X--\r\n",
+            'post' => ['title' => 'A title'],
+            'files' => ['doc' => [
+                'name' => 'a.txt',
+                'full_path' => 'a.txt',
+                'type' => 'text/plain',
+                'tmp_name' => $path,
+                'error' => UPLOAD_ERR_OK,
+                'size' => 9,
+            ]],
+        ]);
+
+        $psr = (new RequestFactory(new Psr17Factory()))->create($request);
+
+        self::assertSame(['title' => 'A title'], $psr->getParsedBody(), 'the text field reaches the parsed body');
+
+        $uploaded = $psr->getUploadedFiles();
+        self::assertArrayHasKey('doc', $uploaded);
+        self::assertSame('a.txt', $uploaded['doc']->getClientFilename());
+        self::assertSame(9, $uploaded['doc']->getSize());
+        self::assertSame(UPLOAD_ERR_OK, $uploaded['doc']->getError());
+
+        $destination = sys_get_temp_dir() . DIRECTORY_SEPARATOR . 'spup-moved-' . bin2hex(random_bytes(6));
+        $uploaded['doc']->moveTo($destination);
+        self::assertSame('FILEBYTES', file_get_contents($destination), 'moveTo() stores the client bytes');
+
+        @unlink($destination);
+        @unlink($path);
+    }
+
+    /**
+     * A bracketed upload field keeps `$_FILES`' transposed nesting in the PSR-7 tree.
+     */
+    public function test_a_bracketed_upload_field_is_nested_like_php(): void
+    {
+        $path = tempnam(sys_get_temp_dir(), 'spup');
+        self::assertIsString($path);
+        file_put_contents($path, 'BYE');
+
+        $request = self::request([
+            'method' => 'POST',
+            'uri' => '/upload',
+            'headers' => ['Content-Type' => 'multipart/form-data; boundary=X'],
+            'body' => '',
+            'post' => [],
+            'files' => ['a' => [
+                'name' => ['b' => 'y.txt'],
+                'full_path' => ['b' => 'y.txt'],
+                'type' => ['b' => 'text/plain'],
+                'tmp_name' => ['b' => $path],
+                'error' => ['b' => UPLOAD_ERR_OK],
+                'size' => ['b' => 3],
+            ]],
+        ]);
+
+        $uploaded = (new RequestFactory(new Psr17Factory()))->create($request)->getUploadedFiles();
+
+        self::assertArrayHasKey('a', $uploaded);
+        self::assertIsArray($uploaded['a']);
+        self::assertArrayHasKey('b', $uploaded['a']);
+        self::assertSame('y.txt', $uploaded['a']['b']->getClientFilename());
+
+        @unlink($path);
     }
 }

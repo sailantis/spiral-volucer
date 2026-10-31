@@ -21,11 +21,28 @@ use Sailantis\SpiralVolucer\WorkerRunner;
 [$http, $container] = TestHttp::build(
     static function (ServerRequestInterface $request): ResponseInterface {
         $psr17 = new Psr17Factory();
+
+        // The uploaded files, described rather than dumped: a `UploadedFile` is not serialisable,
+        // and what matters is the name, the size and that the bytes are the client's.
+        $files = [];
+        foreach ($request->getUploadedFiles() as $field => $file) {
+            $stream = $file->getStream();
+            $stream->rewind();
+            $files[$field] = [
+                'name' => $file->getClientFilename(),
+                'type' => $file->getClientMediaType(),
+                'size' => $file->getSize(),
+                'contents' => $stream->getContents(),
+                'error' => $file->getError(),
+            ];
+        }
+
         $body = $psr17->createStream(json_encode([
             'method' => $request->getMethod(),
             'path' => $request->getUri()->getPath(),
             'query' => $request->getQueryParams(),
             'post' => $request->getParsedBody(),
+            'files' => $files,
             'cookies' => $request->getCookieParams(),
             'remote_addr' => $request->getAttribute('server_params')['REMOTE_ADDR'] ?? null,
         ], JSON_THROW_ON_ERROR));

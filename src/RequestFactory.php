@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Sailantis\SpiralVolucer;
 
 use Nyholm\Psr7\Factory\Psr17Factory;
+use Nyholm\Psr7\UploadedFile;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Http\Message\UploadedFileInterface;
 use Spiral\Core\ContainerInterface;
@@ -65,13 +66,89 @@ final class RequestFactory
         return $psr->withQueryParams(self::queryParams($request->uri))
             ->withCookieParams(self::cookies($request->header('Cookie') ?? ''))
             ->withParsedBody($parsed)
-            ->withUploadedFiles([])
+            ->withUploadedFiles(self::uploadedFiles($request))
             ->withAttribute('volucer.script_filename', $request->scriptFilename)
             // PSR-7 has no separate "server params" concept, so they travel as an attribute —
             // which is what `ServerRequestInterface::getServerParams()` is conventionally built
             // from. Spiral's session and CSRF middleware read `REMOTE_ADDR` and `HTTP_HOST` here.
             ->withAttribute('server_params', self::serverParams($request, $host, $port));
     }
+
+    /**
+     * The uploaded files, as PSR-7 `UploadedFileInterface` objects.
+     *
+     * Built from the SDK's `$_FILES` shape because that is what the parser produced, and because
+     * a second parser here would be a second answer to the same question. `$_FILES` is
+     * transposed — `name="a[b]"` gives `$_FILES['a']['name']['b']` — so the file *fields* are
+     * reassembled from the `name` sub-tree, which is the same order `FileBag` uses on the
+     * Symfony side.
+     *
+     * `Nyholm\Psr7\UploadedFile::moveTo()` already works here: it branches on
+     * `PHP_SAPI === 'cli'` and uses `rename()` rather than `move_uploaded_file()`, which is
+     * exactly the situation a worker is in. That is why this bridge needed no flag of its own,
+     * unlike the two Symfony-based ones.
+     *
+     * @return array<string, mixed>
+     */
+    private static function uploadedFiles(VolucerRequest $request): array
+    {
+        $files = $request->files();
+        if ($files === []) {
+            return [];
+        }
+
+        $out = [];
+        foreach ($files as $field => $entry) {
+            if (!is_array($entry) || !isset($entry['name'], $entry['tmp_name'])) {
+                continue;
+            }
+            $out[$field] = self::fromFilesEntry($entry['name'], $entry);
+        }
+
+        return $out;
+    }
+
+    /**
+     * Rebuild one `$_FILES` group from its `name` sub-tree and the parallel leaf keys.
+     *
+     * @param mixed $names the `name` leaf (a string, or a nested array for `a[b]`/`a[]`)
+     * @param array<string, mixed> $entry the whole `$_FILES` entry
+     * @return mixed
+     */
+    private static function fromFilesEntry($names, array $entry)
+    {
+        if (is_array($names)) {
+            $out = [];
+            foreach ($names as $key => $child) {
+                $nested = [];
+                foreach (self::FILE_LEAVES as $leaf) {
+                    $nested[$leaf] = $entry[$leaf][$key] ?? null;
+                }
+                $out[$key] = self::fromFilesEntry($child, $nested);
+            }
+
+            return $out;
+        }
+
+        $path = $entry['tmp_name'] ?? '';
+        $error = $entry['error'] ?? UPLOAD_ERR_NO_FILE;
+        $size = $entry['size'] ?? null;
+
+        // Nyholm's order is `($streamOrFile, $size, $errorStatus, $clientFilename,
+        // $clientMediaType)` — **not** Symfony's `($path, $name, $type, $error)`. Getting these
+        // the wrong way round is silent: `$size` would receive a filename and throw, or worse, a
+        // correct-looking int would land in `$errorStatus`.
+        return new UploadedFile(
+            is_string($path) ? $path : '',
+            is_int($size) ? $size : 0,
+            is_int($error) ? $error : UPLOAD_ERR_NO_FILE,
+            is_string($names) ? $names : '',
+            is_string($entry['type'] ?? null) && $entry['type'] !== '' ? $entry['type'] : null,
+        );
+    }
+
+    /** The leaf keys of a `$_FILES` entry, in the order PHP emits them. */
+    private const FILE_LEAVES = ['name', 'full_path', 'type', 'tmp_name', 'error', 'size'];
 
     /**
      * The CGI-shaped server parameters a PSR-7 request cannot carry natively.
@@ -105,21 +182,29 @@ final class RequestFactory
     /**
      * The parsed body, for the media types a PHP SAPI would populate `$_POST` from.
      *
-     * `multipart/form-data` is deliberately not parsed here. A worker is handed a body the server
-     * has already read, so the boundary is the only thing that could be parsed — and a parser
-     * that silently produced a truncated set of files would be worse than one that produced none,
-     * because an application cannot tell the difference from "the client sent no files". The
-     * `upstream` backend is the answer for uploads, and it costs two lines of configuration.
+     * Both of the two a SAPI parses are handled, but by different routes: a urlencoded body is
+     * parsed here, while `multipart/form-data` is taken from the SDK's already-parsed `post`
+     * array. Re-parsing the raw body for multipart would write every upload a second time, since
+     * the SDK streamed each file part to disk as it arrived.
      *
      * @return array<string, mixed>|null null is PSR-7's "no parsed body"
      */
     public static function parsedBody(VolucerRequest $request): ?array
     {
+        $contentType = strtolower(trim(explode(';', $request->contentType() ?? '')[0]));
+
+        if ($contentType === 'multipart/form-data') {
+            $post = $request->post();
+
+            // `null`, not `[]`, because PSR-7 distinguishes "no parsed body" from "an empty one".
+            // A multipart form with no text fields is the former as far as a PSR-7 application is
+            // concerned, and the files arrive through `getUploadedFiles()`.
+            return $post === [] ? null : $post;
+        }
+
         if ($request->body === '') {
             return null;
         }
-
-        $contentType = strtolower(trim(explode(';', $request->contentType() ?? '')[0]));
 
         if ($contentType !== 'application/x-www-form-urlencoded') {
             return null;
