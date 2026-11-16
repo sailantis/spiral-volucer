@@ -1,0 +1,22 @@
+# Changelog
+
+All notable changes to `sailantis/spiral-volucer` are documented here.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+Version numbers follow `sailantis/volucer-worker`, and `dev-main` is aliased to
+`0.4.x-dev` to match.
+
+## [Unreleased]
+
+## [0.4.2] - 2026-11-16
+
+First tagged release.
+
+### Added
+
+- A bridge and worker runner that run a Spiral dispatcher inside a per-request scope on a
+  persistent volucer worker, so the framework resets the state it was built to reset.
+- Multipart uploads, so a worker request reaches `getUploadedFiles()`.
+- Requires `sailantis/volucer-worker` `^0.4.2`.
