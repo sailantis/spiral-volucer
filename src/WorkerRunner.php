@@ -7,10 +7,11 @@ namespace Sailantis\SpiralVolucer;
 use Psr\Http\Message\ResponseInterface;
 use Psr\Http\Message\ServerRequestInterface;
 use Psr\Container\ContainerInterface;
+use Sailantis\SpiralVolucer\Grpc\GrpcWorker;
 use Spiral\Core\Scope;
 use Spiral\Core\ScopeInterface;
-use Spiral\Http\CurrentRequest;
 use Spiral\Http\Http;
+use Volucer\Grpc\ServiceDispatcher;
 use Volucer\Request as VolucerRequest;
 use Volucer\Response as VolucerResponse;
 use Volucer\Worker;
@@ -40,30 +41,64 @@ use Throwable;
  *   superglobals are process state rather than scope state.
  * - **Not touched:** the outer container's singletons. That is deliberate and it is the point of
  *   the worker model — a warm container is what the deployment is buying.
+ *
+ * ## gRPC
+ *
+ * The same loop answers gRPC calls, because volucer picks a protocol by content type rather than
+ * by a second process or port. A call gets a scope of its own named `grpc` — not `http`, because
+ * it is not a page request and has no PSR-7 request to bind — so nothing it resolves outlives it.
  */
 final class WorkerRunner
 {
     private readonly RequestFactory $requests;
 
+    /** The gRPC half, built on first use so it can carry this runner's scope. */
+    private ?GrpcWorker $grpc = null;
+
     /**
      * `$container` is typed as both interfaces because the two methods this class uses live on
      * different ones: `runScope()` is Spiral's `ScopeInterface`, and `get()` is PSR-11's. Spiral's
      * own `Container` implements both, and a narrower type would force a cast at every call site.
+     *
+     * @param ServiceDispatcher|null $grpcDispatcher The application's gRPC services, or null for a
+     *                                                worker that serves none.
      */
     public function __construct(
         private readonly Http $http,
         private readonly ScopeInterface&ContainerInterface $container,
         ?RequestFactory $requests = null,
+        private readonly ?ServiceDispatcher $grpcDispatcher = null,
     ) {
         $this->requests = $requests ?? new RequestFactory();
     }
 
     /**
+     * The gRPC half, wired to this runner's container.
+     *
+     * Null when the application registered no dispatcher. A call gets a scope of its own named
+     * `grpc` — see {@see GrpcWorker} for why it is not `http` — so nothing the call resolves
+     * outlives it, and nothing a page request left behind reaches it.
+     */
+    public function grpc(): ?GrpcWorker
+    {
+        if ($this->grpcDispatcher === null) {
+            return null;
+        }
+
+        return $this->grpc ??= new GrpcWorker($this->grpcDispatcher, $this->container);
+    }
+
+    /**
      * Serve requests until the server closes the channel.
+     *
+     * A gRPC call is identified by its content type, so both protocols share this one loop; the
+     * registration below only decides who answers a call.
      */
     public function run(?Worker $worker = null): void
     {
         $worker ??= Worker::connect();
+
+        $this->grpc()?->register($worker);
 
         $worker->run(function (VolucerRequest $request, Worker $worker): VolucerResponse {
             try {

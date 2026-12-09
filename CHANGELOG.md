@@ -6,9 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 Version numbers follow `sailantis/volucer-worker`, and `dev-main` is aliased to
-`0.4.x-dev` to match.
+`0.7.x-dev` to match.
 
 ## [Unreleased]
+
+### Added
+
+- **gRPC support.** The worker serves HTTP and gRPC calls, identifying gRPC by content type.
+  Register services in `grpc-services.php`. The adapter resolves handlers through the container
+  and delegates call processing to `sailantis/volucer-worker`'s `ServiceDispatcher`, which removes
+  request framing, parses the payload into the method's `protoc`-generated request class, and
+  frames the reply.
+- Each gRPC call runs in its own `grpc` scope, separate from the `http` scope. No PSR-7 request is
+  bound in this scope, and objects resolved there are released when the scope ends.
+
+### Changed
+
+- Requires `sailantis/volucer-worker` `^0.7` for the dispatcher and shared registration loader.
+  Use `dev-main` until that release is tagged.
 
 ## [0.5.0] - 2026-12-02
 
